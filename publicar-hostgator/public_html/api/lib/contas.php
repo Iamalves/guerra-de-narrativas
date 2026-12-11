@@ -22,10 +22,10 @@ function criaConta(): void {
   if (!$email) erro(400, 'Digite um e-mail válido, como nome@exemplo.com.');
   if (!validaSenha($senha)) erro(400, 'A senha precisa ter pelo menos 6 caracteres.');
   $chave = mb_strtolower($nome);
-  foreach (linhas('SELECT nome_chave, email_chave FROM jogadores WHERE nome_chave = ? OR email_chave = ?', [$chave, $email]) as $r) {
-    if ($r['email_chave'] === $email) erro(409, 'Esse e-mail já tem uma conta. Entre com ele.');
-  }
+  /* o apelido é público (aparece para os amigos), então dá para dizer que está em uso; o e-mail não: a mesma resposta
+     serve para "e-mail em uso", para quem tenta descobrir de quem é um e-mail */
   if (linha('SELECT 1 FROM jogadores WHERE nome_chave = ?', [$chave])) erro(409, 'Esse apelido já existe. Escolha outro ou entre com ele.');
+  if (linha('SELECT 1 FROM jogadores WHERE email_chave = ?', [$email])) erro(409, 'Não deu para criar a conta com esse e-mail. Se ele já é seu, entre com ele.');
   try {
     q('INSERT INTO jogadores (nome, nome_chave, email, email_chave, senha_hash, lado, criado_em) VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP())',
       [$nome, $chave, $email, $email, password_hash((string) $senha, PASSWORD_DEFAULT), $lado]);
@@ -48,6 +48,10 @@ function entra(): void {
   $r = ($email || $nome) && is_string($senha)
     ? linha($email ? 'SELECT id, nome, senha_hash, lado FROM jogadores WHERE email_chave = ?' : 'SELECT id, nome, senha_hash, lado FROM jogadores WHERE nome_chave = ?', [$email ?? mb_strtolower((string) $nome)])
     : null;
+  /* além do limite por IP, um limite por conta: quem troca de IP não fica tentando senhas na mesma conta sem parar */
+  if (($email || $nome) && !limite('sc:' . substr(hash('sha256', $email ?? mb_strtolower((string) $nome)), 0, 40), 10, 600)) erro(429, 'Muitas tentativas nesta conta. Espere alguns minutos.');
+  /* conta que não existe também gasta o tempo de calcular uma senha: a demora da resposta não diz se a conta existe */
+  if (!$r) password_hash(is_string($senha) ? $senha : '', PASSWORD_DEFAULT);
   if (!$r || !password_verify((string) $senha, $r['senha_hash'])) erro(401, 'Apelido, e-mail ou senha não conferem.');
   if (password_needs_rehash($r['senha_hash'], PASSWORD_DEFAULT)) q('UPDATE jogadores SET senha_hash = ? WHERE id = ?', [password_hash((string) $senha, PASSWORD_DEFAULT), $r['id']]);
   $id = (string) $r['id'];

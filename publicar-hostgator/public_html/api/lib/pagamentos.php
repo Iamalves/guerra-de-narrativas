@@ -22,6 +22,9 @@ const PACOTES_HEROIS = [
 ];
 /** bônus da primeira compra de F$ de cada conta (50% a mais) */
 const BONUS_PRIMEIRA = 0.5;
+/** limites das chamadas ao Mercado Pago por jogador: compras novas a cada 10 minutos, compras em aberto no último dia,
+    e intervalo mínimo entre duas conferências da mesma compra */
+const MAX_COMPRAS = 10, MAX_ABERTAS = 10, CONFERE_A_CADA_SEG = 5;
 const STATUS_MP = ['approved' => 'aprovada', 'authorized' => 'pendente', 'pending' => 'pendente', 'in_process' => 'pendente', 'in_mediation' => 'pendente',
   'rejected' => 'recusada', 'cancelled' => 'cancelada', 'refunded' => 'estornada', 'charged_back' => 'estornada'];
 
@@ -72,26 +75,39 @@ function mp(string $caminho, string $metodo = 'GET', $corpo = null, ?string $ide
   return $d;
 }
 
-/** aplica um pagamento (da API do Mercado Pago ou do simulador) à compra dele */
+/** aplica um pagamento (da API do Mercado Pago ou do simulador) à compra dele.
+    Numa transação, com a linha do jogador travada: duas aprovações da mesma conta ao mesmo tempo (aviso + conferência)
+    passam uma depois da outra, e o bônus da primeira compra sai uma vez só */
 function aplicaPagamento(array $p): void {
   $compraId = (string) ($p['external_reference'] ?? '');
   if (!preg_match('/^[0-9a-f-]{36}$/', $compraId)) return;
-  $c = linha('SELECT valor_centavos, moeda, status, jogador_id, fs, bonus, pacote FROM compras WHERE id = ?', [$compraId]);
-  if (!$c) return;
-  $novo = STATUS_MP[$p['status'] ?? ''] ?? 'pendente';
-  if ($novo === 'aprovada' && ((int) round(((float) ($p['transaction_amount'] ?? 0)) * 100) !== (int) $c['valor_centavos'] || ($p['currency_id'] ?? 'BRL') !== $c['moeda'])) {
-    error_log("GN: pagamento {$p['id']} com valor ou moeda diferentes da compra $compraId: não aprovado");
-    $novo = 'recusada';
-  }
-  if ($c['status'] === 'aprovada' && $novo === 'pendente') return;
-  /* primeira compra aprovada de F$ da conta: rende BONUS_PRIMEIRA a mais (decidido na aprovação) */
-  if ($novo === 'aprovada' && $c['status'] !== 'aprovada' && (int) $c['fs'] > 0 && !(int) $c['bonus'] && !ehHerois($c['pacote']) && !jaComprou((string) $c['jogador_id'], $compraId))
-    q('UPDATE compras SET fs = ROUND(fs * ?), bonus = 1 WHERE id = ? AND bonus = 0', [1 + BONUS_PRIMEIRA, $compraId]);
-  $quando = agora();
-  q("UPDATE compras SET status = ?, status_mp = ?, status_detalhe = ?, mp_pagamento = ?, atualizada_em = ?,
-       aprovada_em = CASE WHEN ? = 'aprovada' THEN COALESCE(aprovada_em, ?) ELSE aprovada_em END WHERE id = ?",
-    [$novo, $p['status'] ?? null, isset($p['status_detail']) ? substr((string) $p['status_detail'], 0, 80) : null, (string) $p['id'], $quando, $novo, $quando, $compraId]);
-  if ($novo === 'estornada' && $c['status'] === 'aprovada') error_log("GN: compra $compraId estornada depois de aprovada: confira o F$ ou os heróis do jogador.");
+  $dono = linha('SELECT jogador_id FROM compras WHERE id = ?', [$compraId]);
+  if (!$dono) return;
+  transacao(function () use ($p, $compraId, $dono) {
+    linha('SELECT id FROM jogadores WHERE id = ? FOR UPDATE', [$dono['jogador_id']]);
+    $c = linha('SELECT valor_centavos, moeda, status, jogador_id, fs, bonus, pacote, entregue_em, concedidos FROM compras WHERE id = ? FOR UPDATE', [$compraId]);
+    $novo = STATUS_MP[$p['status'] ?? ''] ?? 'pendente';
+    if ($novo === 'aprovada' && ((int) round(((float) ($p['transaction_amount'] ?? 0)) * 100) !== (int) $c['valor_centavos'] || ($p['currency_id'] ?? 'BRL') !== $c['moeda'])) {
+      error_log("GN: pagamento {$p['id']} com valor ou moeda diferentes da compra $compraId: não aprovado");
+      $novo = 'recusada';
+    }
+    if ($c['status'] === 'aprovada' && $novo === 'pendente') return;
+    /* compra já estornada não volta: o que ela deu já foi tirado */
+    if ($c['status'] === 'estornada' && $novo !== 'estornada') return;
+    /* primeira compra aprovada de F$ da conta: rende BONUS_PRIMEIRA a mais (decidido na aprovação) */
+    if ($novo === 'aprovada' && $c['status'] !== 'aprovada' && (int) $c['fs'] > 0 && !(int) $c['bonus'] && !ehHerois($c['pacote']) && !jaComprou((string) $c['jogador_id'], $compraId))
+      q('UPDATE compras SET fs = ROUND(fs * ?), bonus = 1 WHERE id = ? AND bonus = 0', [1 + BONUS_PRIMEIRA, $compraId]);
+    $quando = agora();
+    q("UPDATE compras SET status = ?, status_mp = ?, status_detalhe = ?, mp_pagamento = ?, atualizada_em = ?,
+         aprovada_em = CASE WHEN ? = 'aprovada' THEN COALESCE(aprovada_em, ?) ELSE aprovada_em END WHERE id = ?",
+      [$novo, $p['status'] ?? null, isset($p['status_detail']) ? substr((string) $p['status_detail'], 0, 80) : null, (string) $p['id'], $quando, $novo, $quando, $compraId]);
+    /* estornada depois de aprovada: tira do progresso o F$ entregue e os personagens que a compra deu */
+    if ($novo === 'estornada' && $c['status'] === 'aprovada') {
+      $c['fs'] = (int) linha('SELECT fs FROM compras WHERE id = ?', [$compraId])['fs'];
+      revogaCompra($c);
+      error_log("GN: compra $compraId estornada depois de aprovada: F$ e personagens dela retirados do progresso.");
+    }
+  });
 }
 /** pergunta ao Mercado Pago o último pagamento desta compra */
 function confereNoMercadoPago(string $compraId): void {
@@ -139,6 +155,12 @@ function criaCompra(): void {
   $j = exigeConta(); $chave = campo(corpo(), 'pacote');
   if (!is_string($chave) || (!ehFs($chave) && !ehHerois($chave))) erro(400, 'Pacote não existe.');
   if (!pagamentosLigados()) erro(503, 'As compras ainda não estão disponíveis.');
+  /* cada compra cria uma preferência no Mercado Pago com o token da loja: sem limite, uma conta só poderia gastar a cota
+     de chamadas da loja e travar o pagamento de todos */
+  if (!limite('compra:' . $j['id'], MAX_COMPRAS, 600)) erro(429, 'Muitas compras seguidas. Espere alguns minutos.');
+  $abertas = (int) (linha("SELECT COUNT(*) AS n FROM compras WHERE jogador_id = ? AND status IN ('criada', 'pendente') AND criada_em > ?",
+    [$j['id'], daquiA(-86400)])['n'] ?? 0);
+  if ($abertas >= MAX_ABERTAS) erro(429, 'Você tem compras em aberto demais. Termine ou espere as que já começou.');
   if (ehHerois($chave) && linha("SELECT 1 FROM compras WHERE jogador_id = ? AND pacote = ? AND status = 'aprovada'", [$j['id'], $chave]))
     erro(409, 'Você já tem esse pacote: os heróis estão na sua conta.');
   $p = ehHerois($chave) ? PACOTES_HEROIS[$chave] : PACOTES[$chave];
@@ -180,7 +202,9 @@ function situacaoCompra(string $id): void {
   $le = fn() => linha('SELECT id, pacote, fs, status, entregue_em IS NOT NULL AS entregue FROM compras WHERE id = ? AND jogador_id = ?', [$id, $j['id']]);
   $c = $le();
   if (!$c) erro(404, 'Compra não encontrada.');
-  if (in_array($c['status'], ['criada', 'pendente'], true)) {
+  /* pergunta ao Mercado Pago no máximo a cada CONFERE_A_CADA_SEG segundos por compra (o jogo confere a cada 10 s) */
+  if (in_array($c['status'], ['criada', 'pendente'], true)
+      && q('UPDATE compras SET atualizada_em = ? WHERE id = ? AND atualizada_em < ?', [agora(), $id, daquiA(-CONFERE_A_CADA_SEG)])->rowCount() > 0) {
     try { confereNoMercadoPago($id); $c = $le(); } catch (Throwable $e) { error_log('GN: ' . $e->getMessage()); }
   }
   responde(200, compraParaJson($c));
