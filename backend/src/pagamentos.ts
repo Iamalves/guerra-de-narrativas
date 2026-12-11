@@ -11,8 +11,15 @@
    papel do Mercado Pago, para testar o fluxo inteiro sem credenciais. */
 import { Router, type Request } from 'express';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { pool } from './db.ts';
+import { pool, emTransacao } from './db.ts';
 import { exigeConta } from './contas.ts';
+import { limitador } from './seguranca.ts';
+import { revogaCompra } from './economia.ts';
+
+/* cada compra nova cria uma preferência no Mercado Pago com o token da loja, e cada conferência faz uma busca lá:
+   sem limite, uma conta só poderia gastar a cota de chamadas da loja e travar o pagamento de todos */
+const MAX_COMPRAS = 10, MAX_ABERTAS = 10, CONFERE_A_CADA_SEG = 5;
+const compras = limitador(MAX_COMPRAS, 10 * 60 * 1000);
 
 /** pacotes de F$ à venda: o preço vale só daqui (o navegador manda só o nome do pacote).
     As etiquetas dizem só o que é verdade: a nossa recomendação e o que rende mais F$ por real (as contas estão no teste) */
@@ -43,9 +50,9 @@ export const BONUS_PRIMEIRA = 0.5;
 const ehHerois = (k: string): k is keyof typeof PACOTES_HEROIS => Object.hasOwn(PACOTES_HEROIS, k);
 const ehFs = (k: string): k is keyof typeof PACOTES => Object.hasOwn(PACOTES, k);
 const nomePacote = (k: string) => (ehHerois(k) ? PACOTES_HEROIS[k].nome : ehFs(k) ? PACOTES[k].nome : k);
-const heroisDe = (k: string): string[] => (ehHerois(k) ? [...PACOTES_HEROIS[k].herois] : []);
+export const heroisDe = (k: string): string[] => (ehHerois(k) ? [...PACOTES_HEROIS[k].herois] : []);
 /** pacote completo: o lado inteiro que ele libera (null nos outros) */
-const todosDe = (k: string): 'pt' | 'br' | null => (ehHerois(k) && 'todos' in PACOTES_HEROIS[k] ? PACOTES_HEROIS[k].lado : null);
+export const todosDe =(k: string): 'pt' | 'br' | null => (ehHerois(k) && 'todos' in PACOTES_HEROIS[k] ? PACOTES_HEROIS[k].lado : null);
 const oQueVem = (fs: number, pacote = '') => {
   if (todosDe(pacote)) return 'todos os personagens e heróis do lado, até os exclusivos';
   const h = heroisDe(pacote).length, txt = h ? (h === 1 ? '1 herói exclusivo' : h + ' heróis exclusivos') : '';
@@ -93,28 +100,42 @@ const STATUS: Record<string, string> = {
 
 /** aplica um pagamento (vindo da API do Mercado Pago ou do simulador) à compra dele.
     Só aprova se valor e moeda baterem com a compra; uma compra aprovada não volta a pendente. */
+/* numa transação, com a linha do jogador travada: duas aprovações da mesma conta ao mesmo tempo (aviso + conferência)
+   passam uma depois da outra, e o bônus da primeira compra sai uma vez só. PUT /progresso trava a mesma linha */
 async function aplicaPagamento(p: PagamentoMP): Promise<void> {
   const compraId = p.external_reference;
   if (!compraId || !/^[0-9a-f-]{36}$/.test(compraId)) return;
-  const c = (await pool.query<{ valor_centavos: number; moeda: string; status: string; jogador_id: string; fs: number; bonus: boolean; pacote: string }>(
-    'SELECT valor_centavos, moeda, status, jogador_id, fs, bonus, pacote FROM compras WHERE id = $1', [compraId])).rows[0];
-  if (!c) return;
-  let novo = STATUS[p.status] ?? 'pendente';
-  if (novo === 'aprovada' && (Math.round((p.transaction_amount ?? 0) * 100) !== c.valor_centavos || (p.currency_id ?? 'BRL') !== c.moeda)) {
-    console.error(`Pagamento ${p.id} com valor ou moeda diferentes da compra ${compraId}: não aprovado`);
-    novo = 'recusada';
-  }
-  if (c.status === 'aprovada' && novo === 'pendente') return;
-  /* primeira compra aprovada de F$ da conta: rende BONUS_PRIMEIRA a mais. É decidido na aprovação (e não ao criar a
-     compra) para não valer em duas compras abertas ao mesmo tempo */
-  if (novo === 'aprovada' && c.status !== 'aprovada' && c.fs > 0 && !c.bonus && !ehHerois(c.pacote) && !(await jaComprou(String(c.jogador_id), compraId)))
-    await pool.query('UPDATE compras SET fs = round(fs * $2::numeric), bonus = true WHERE id = $1 AND NOT bonus', [compraId, 1 + BONUS_PRIMEIRA]);
-  await pool.query(
-    `UPDATE compras SET status = $2, status_mp = $3, status_detalhe = $4, mp_pagamento = $5, atualizada_em = now(),
-       aprovada_em = CASE WHEN $2 = 'aprovada' THEN COALESCE(aprovada_em, now()) ELSE aprovada_em END
-     WHERE id = $1`,
-    [compraId, novo, p.status, p.status_detail ?? null, String(p.id)]);
-  if (novo === 'estornada' && c.status === 'aprovada') console.warn(`Compra ${compraId} estornada depois de aprovada: confira o F$ ou os heróis do jogador.`);
+  const dono = (await pool.query<{ jogador_id: string }>('SELECT jogador_id FROM compras WHERE id = $1', [compraId])).rows[0];
+  if (!dono) return;
+  await emTransacao(async t => {
+    await t.query('SELECT 1 FROM jogadores WHERE id = $1 FOR UPDATE', [dono.jogador_id]);
+    const c = (await t.query<{ valor_centavos: number; moeda: string; status: string; jogador_id: string; fs: number; bonus: boolean; pacote: string;
+      entregue_em: Date | null; concedidos: string[] | null }>(
+      'SELECT valor_centavos, moeda, status, jogador_id, fs, bonus, pacote, entregue_em, concedidos FROM compras WHERE id = $1 FOR UPDATE', [compraId])).rows[0];
+    let novo = STATUS[p.status] ?? 'pendente';
+    if (novo === 'aprovada' && (Math.round((p.transaction_amount ?? 0) * 100) !== c.valor_centavos || (p.currency_id ?? 'BRL') !== c.moeda)) {
+      console.error(`Pagamento ${p.id} com valor ou moeda diferentes da compra ${compraId}: não aprovado`);
+      novo = 'recusada';
+    }
+    if (c.status === 'aprovada' && novo === 'pendente') return;
+    /* compra já estornada não volta: o que ela deu já foi tirado */
+    if (c.status === 'estornada' && novo !== 'estornada') return;
+    /* primeira compra aprovada de F$ da conta: rende BONUS_PRIMEIRA a mais. É decidido na aprovação (e não ao criar a
+       compra) para não valer em duas compras abertas ao mesmo tempo */
+    if (novo === 'aprovada' && c.status !== 'aprovada' && c.fs > 0 && !c.bonus && !ehHerois(c.pacote)
+        && !(await t.query("SELECT 1 FROM compras WHERE jogador_id = $1 AND status = 'aprovada' AND id <> $2 LIMIT 1", [c.jogador_id, compraId])).rowCount)
+      await t.query('UPDATE compras SET fs = round(fs * $2::numeric), bonus = true WHERE id = $1 AND NOT bonus', [compraId, 1 + BONUS_PRIMEIRA]);
+    await t.query(
+      `UPDATE compras SET status = $2, status_mp = $3, status_detalhe = $4, mp_pagamento = $5, atualizada_em = now(),
+         aprovada_em = CASE WHEN $2 = 'aprovada' THEN COALESCE(aprovada_em, now()) ELSE aprovada_em END
+       WHERE id = $1`,
+      [compraId, novo, p.status, p.status_detail ?? null, String(p.id)]);
+    /* estornada depois de aprovada: tira do progresso o F$ entregue e os personagens que a compra deu */
+    if (novo === 'estornada' && c.status === 'aprovada') {
+      await revogaCompra(t, c);
+      console.warn(`Compra ${compraId} estornada depois de aprovada: F$ e personagens dela retirados do progresso.`);
+    }
+  });
 }
 
 /** pergunta ao Mercado Pago o último pagamento desta compra (para quando o webhook não chega, como em localhost) */
@@ -158,6 +179,11 @@ rotasPagamentos.post('/compras', exigeConta, async (req, res) => {
   const chave = req.body?.pacote;
   if (typeof chave !== 'string' || (!ehFs(chave) && !ehHerois(chave))) { res.status(400).json({ erro: 'Pacote não existe.' }); return; }
   if (!pagamentosLigados()) { res.status(503).json({ erro: 'As compras ainda não estão disponíveis.' }); return; }
+  if (!compras('compra:' + req.jogador!.id)) { res.status(429).json({ erro: 'Muitas compras seguidas. Espere alguns minutos.' }); return; }
+  const abertas = (await pool.query<{ n: number }>(
+    "SELECT count(*)::int AS n FROM compras WHERE jogador_id = $1 AND status IN ('criada', 'pendente') AND criada_em > now() - interval '1 day'",
+    [req.jogador!.id])).rows[0].n;
+  if (abertas >= MAX_ABERTAS) { res.status(429).json({ erro: 'Você tem compras em aberto demais. Termine ou espere as que já começou.' }); return; }
   /* pacote de heróis: um por conta (já comprado e aprovado não vende de novo) */
   if (ehHerois(chave) && (await pool.query("SELECT 1 FROM compras WHERE jogador_id = $1 AND pacote = $2 AND status = 'aprovada'", [req.jogador!.id, chave])).rowCount) {
     res.status(409).json({ erro: 'Você já tem esse pacote: os heróis estão na sua conta.' }); return;
@@ -204,7 +230,10 @@ rotasPagamentos.get('/compras/:id', exigeConta, async (req, res) => {
     'SELECT id, pacote, fs, status, entregue_em IS NOT NULL AS entregue FROM compras WHERE id = $1 AND jogador_id = $2', [id, req.jogador!.id]);
   let c = (await le()).rows[0];
   if (!c) { res.status(404).json({ erro: 'Compra não encontrada.' }); return; }
-  if (c.status === 'criada' || c.status === 'pendente') {
+  /* pergunta ao Mercado Pago no máximo a cada CONFERE_A_CADA_SEG segundos por compra (o jogo confere a cada 10 s) */
+  if ((c.status === 'criada' || c.status === 'pendente') && (await pool.query(
+    `UPDATE compras SET atualizada_em = now() WHERE id = $1 AND atualizada_em < now() - make_interval(secs => $2) RETURNING id`,
+    [id, CONFERE_A_CADA_SEG])).rowCount) {
     try { await confereNoMercadoPago(id); c = (await le()).rows[0]; } catch (e) { console.error(e); }
   }
   res.json({ ...c, herois: heroisDe(c.pacote), todos: todosDe(c.pacote) });

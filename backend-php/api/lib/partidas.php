@@ -3,6 +3,10 @@
 declare(strict_types=1);
 
 const LIMITE_EVENTOS = 20000, LIMITE_RODADAS = 1000, LIMITE_REGISTRO = 5 * 1024 * 1024;
+/* envio de partidas (aberto, sem conta), por endereço: pedidos a cada 10 minutos e bytes guardados por dia */
+const MAX_ENVIOS = 120, MAX_BYTES_DIA = 100 * 1024 * 1024;
+/* progresso: um objeto pequeno (o Node aceita até 300 KB) */
+const LIMITE_PROGRESSO = 300 * 1024;
 
 function nInt($v): ?int { return (is_int($v) || (is_float($v) && is_finite($v))) ? (int) round($v) : null; }
 function nNum($v): ?float { return (is_int($v) || (is_float($v) && is_finite($v))) ? (float) $v : null; }
@@ -93,11 +97,13 @@ function gravaPartida(array $n, string $registro, ?string $jogadorId): bool {
    um registro que nunca vai servir responde 202 "descartado", senão travaria todos os seguintes */
 function recebePartida(): void {
   /* limite por endereço: quem joga manda alguns por partida; um robô mandando milhares para encher o banco é barrado */
-  if (!limite('p:' . ip(), 300, 600)) responde(429, ['ok' => false, 'erro' => 'Muitos envios. Tente mais tarde.']);
+  /* acima do limite responde 429: o registro fica na fila do jogo e vai depois */
+  if (!limite('p:' . ip(), MAX_ENVIOS, 600)) responde(429, ['ok' => false, 'erro' => 'Muitos envios. Tente mais tarde.']);
   $bruto = corpoBruto();
   if (strlen($bruto) > LIMITE_REGISTRO) erro(413, 'envio grande demais');
   $n = normalizaRegistro(corpo());
   if (is_string($n)) responde(202, ['ok' => false, 'descartado' => $n]);
+  if (!limite('pb:' . ip(), MAX_BYTES_DIA, 86400, strlen($bruto))) responde(429, ['ok' => false, 'erro' => 'Muitos envios hoje. Tente amanhã.']);
   $j = jogador();
   if (!gravaPartida($n, $bruto, $j['id'] ?? null)) responde(202, ['ok' => false, 'descartado' => 'partida de outro jogador ou já terminada']);
   responde(200, ['ok' => true]);
@@ -124,13 +130,17 @@ function validaProgresso($p) {
 /* PUT /progresso { dados, entregas? }: "entregas" são as compras que o jogo já somou neste progresso; são marcadas como
    entregues na mesma transação em que o progresso é gravado (nada se perde nem é somado duas vezes) */
 function salvaProgresso(): void {
-  $j = exigeConta(); $b = corpo();
+  $j = exigeConta();
+  if (strlen(corpoBruto()) > LIMITE_PROGRESSO) erro(413, 'envio grande demais');
+  $b = corpo();
   $p = validaProgresso(campo($b, 'dados'));
   if (is_string($p)) erro(400, $p);
   $entregas = array_slice(array_values(array_filter(is_array(campo($b, 'entregas')) ? campo($b, 'entregas') : [],
     fn($x) => is_string($x) && preg_match('/^[0-9a-f-]{36}$/', $x))), 0, 50);
   $r = transacao(function () use ($j, $p, $entregas) {
     $quando = agora();
+    /* uma gravação por vez para cada jogador; o pagamento (aplicaPagamento) trava a mesma linha antes de mexer no progresso */
+    linha('SELECT id FROM jogadores WHERE id = ? FOR UPDATE', [$j['id']]);
     $guardado = linha('SELECT dados, janela_inicio, ganho_janela FROM progresso WHERE jogador_id = ? FOR UPDATE', [$j['id']]);
     /* compras que este progresso já inclui: o F$ delas não conta como ganho jogando */
     $entregues = []; $entregueFs = 0;
@@ -144,7 +154,8 @@ function salvaProgresso(): void {
         q("UPDATE compras SET entregue_em = ?, atualizada_em = ? WHERE id IN ($in2)", array_merge([$quando, $quando], $entregues));
       }
     }
-    [$p, $corrigido, $credito, $horaCredito] = confereEconomia($p, $guardado, $entregueFs, direitos($j['id']));
+    [$p, $corrigido, $credito, $horaCredito, $concedidos] = confereEconomia($p, $guardado, $entregueFs, direitos($j['id']));
+    anotaConcedidos((string) $j['id'], $concedidos);
     q('INSERT INTO progresso (jogador_id, dados, atualizado_em, janela_inicio, ganho_janela) VALUES (?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE dados = VALUES(dados), atualizado_em = VALUES(atualizado_em), janela_inicio = VALUES(janela_inicio), ganho_janela = VALUES(ganho_janela)',
       [$j['id'], json($p), $quando, $horaCredito, (int) floor($credito)]);
