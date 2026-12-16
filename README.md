@@ -65,7 +65,7 @@ especial e poder do herói, e uma foto de cada rodada. No banco:
 - `partida_eventos`: cada ação, em ordem, com rodada, segundo, verba, personagem e posição;
 - `partida_rodadas`: o fim de cada rodada;
 - visões prontas `colocacoes` e `evolucoes`;
-- `GET /api/analise/personagens`: resumo por personagem (vezes colocado, vitórias e derrotas).
+- `GET /api/analise/personagens`: resumo por personagem (vezes colocado, vitórias e derrotas). Só com o cabeçalho `X-Chave-Admin` igual a `CHAVE_ADMIN` (Node) ou `chave_admin` (PHP).
 
 Partidas jogadas com conta ficam ligadas ao jogador. Para trazer registros antigos (o `registros/partidas.jsonl` do
 servidor antigo, ou o arquivo baixado em Opções → Registro das partidas):

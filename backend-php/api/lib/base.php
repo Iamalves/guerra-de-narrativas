@@ -75,7 +75,9 @@ function linha(string $sql, array $p = []): ?array { $r = q($sql, $p)->fetch(); 
 function linhas(string $sql, array $p = []): array { return q($sql, $p)->fetchAll(); }
 /** roda $fn numa transação */
 function transacao(callable $fn) {
-  $d = db(); $d->beginTransaction();
+  $d = db();
+  if ($d->inTransaction()) return $fn(); // já dentro de uma: vale a de fora
+  $d->beginTransaction();
   try { $r = $fn(); $d->commit(); return $r; } catch (Throwable $e) { $d->rollBack(); throw $e; }
 }
 
@@ -119,16 +121,17 @@ function validaEmail($e): ?string {
   return strlen($m[1]) <= 64 ? $e : null;
 }
 function ip(): string { return (string) ($_SERVER['REMOTE_ADDR'] ?? '?'); }
-/** limite de tentativas por chave (no banco, porque o PHP não guarda memória entre pedidos). true = pode seguir */
-function limite(string $chave, int $max, int $janelaSeg): bool {
-  $r = linha('SELECT n, ate > UTC_TIMESTAMP() AS valendo FROM tentativas WHERE chave = ?', [$chave]);
-  if (!$r || !$r['valendo']) {
-    q('REPLACE INTO tentativas (chave, n, ate) VALUES (?, 1, ?)', [$chave, daquiA($janelaSeg)]);
-    if (random_int(1, 200) === 1) q('DELETE FROM tentativas WHERE ate < UTC_TIMESTAMP()');
-    return true;
-  }
-  q('UPDATE tentativas SET n = n + 1 WHERE chave = ?', [$chave]);
-  return ((int) $r['n']) + 1 <= $max;
+/** limite de tentativas por chave (no banco, porque o PHP não guarda memória entre pedidos). true = pode seguir.
+    peso: quanto o pedido conta (1 por padrão; o envio de partidas conta os bytes).
+    Soma e lê numa conta só no banco (INSERT ... ON DUPLICATE KEY UPDATE): pedidos ao mesmo tempo não passam juntos */
+function limite(string $chave, int $max, int $janelaSeg, int $peso = 1): bool {
+  /* a ordem das atribuições importa: n é calculado com o "ate" antigo, e só depois a janela é renovada */
+  q('INSERT INTO tentativas (chave, n, ate) VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE n = IF(ate > UTC_TIMESTAMP(), n + VALUES(n), VALUES(n)),
+                             ate = IF(ate > UTC_TIMESTAMP(), ate, VALUES(ate))', [$chave, $peso, daquiA($janelaSeg)]);
+  if (random_int(1, 200) === 1) q('DELETE FROM tentativas WHERE ate < UTC_TIMESTAMP()');
+  $r = linha('SELECT n FROM tentativas WHERE chave = ?', [$chave]);
+  return $r !== null && (int) $r['n'] <= $max;
 }
 
 /* ---------- sessão ---------- */

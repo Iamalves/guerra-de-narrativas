@@ -43,14 +43,15 @@ export function validaEmail(email: unknown): string | null {
   return m && m[1].length <= 64 ? e : null;
 }
 
-/** limite simples de tentativas por chave (IP), em memória: protege o login de tentativas em massa */
+/** limite simples de tentativas por chave (IP), em memória: protege o login de tentativas em massa.
+    peso: quanto o pedido conta (1 por padrão; o envio de partidas conta os bytes) */
 export function limitador(max: number, janelaMs: number) {
   const mapa = new Map<string, { n: number; ate: number }>();
-  return (chave: string): boolean => {
+  return (chave: string, peso = 1): boolean => {
     const agora = Date.now();
     const r = mapa.get(chave);
-    if (!r || r.ate < agora) { mapa.set(chave, { n: 1, ate: agora + janelaMs }); return true; }
-    r.n++;
+    if (!r || r.ate < agora) { mapa.set(chave, { n: peso, ate: agora + janelaMs }); return peso <= max; }
+    r.n += peso;
     if (mapa.size > 10000) for (const [k, v] of mapa) if (v.ate < agora) mapa.delete(k);
     return r.n <= max;
   };

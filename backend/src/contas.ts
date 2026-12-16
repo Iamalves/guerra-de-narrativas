@@ -34,6 +34,10 @@ async function abreSessao(jogadorId: string) {
 }
 
 const tentativas = limitador(20, 10 * 60 * 1000);
+/* além do limite por IP, um limite por conta: quem troca de IP não fica tentando senhas na mesma conta sem parar */
+const tentativasConta = limitador(10, 10 * 60 * 1000);
+/* conta que não existe também gasta o tempo de conferir uma senha: a demora da resposta não diz se a conta existe */
+let hashFalso: Promise<string> | null = null;
 export const rotasContas = Router();
 
 /* criar conta: { nome, email, senha } → { token, jogador } */
@@ -49,8 +53,10 @@ rotasContas.post('/contas', async (req, res) => {
   /* apelido e e-mail são únicos: confere os dois antes, para dizer qual está em uso */
   const ja = await pool.query<{ nome_chave: string; email: string | null }>(
     'SELECT nome_chave, email FROM jogadores WHERE nome_chave = $1 OR lower(email) = $2', [nome.toLowerCase(), email]);
-  if (ja.rows.some(x => x.email?.toLowerCase() === email)) { res.status(409).json({ erro: 'Esse e-mail já tem uma conta. Entre com ele.' }); return; }
-  if (ja.rows.length) { res.status(409).json({ erro: 'Esse apelido já existe. Escolha outro ou entre com ele.' }); return; }
+  /* o apelido é público (aparece para os amigos), então dá para dizer que está em uso; o e-mail não: a mesma resposta
+     serve para "e-mail em uso", para quem tenta descobrir de quem é um e-mail */
+  if (ja.rows.some(x => x.nome_chave === nome.toLowerCase())) { res.status(409).json({ erro: 'Esse apelido já existe. Escolha outro ou entre com ele.' }); return; }
+  if (ja.rows.length) { res.status(409).json({ erro: 'Não deu para criar a conta com esse e-mail. Se ele já é seu, entre com ele.' }); return; }
   let r;
   try {
     r = await pool.query<{ id: string }>(
@@ -76,6 +82,8 @@ rotasContas.post('/sessoes', async (req, res) => {
         [email ?? nome!.toLowerCase()])
     : { rows: [] };
   const j = r.rows[0];
+  if ((email || nome) && !tentativasConta('sc:' + (email ?? nome!.toLowerCase()))) { res.status(429).json({ erro: 'Muitas tentativas nesta conta. Espere alguns minutos.' }); return; }
+  if (!j) await confereSenha(String(senha ?? ''), await (hashFalso ??= hashSenha('conta-que-nao-existe')));
   if (!j || !(await confereSenha(senha as string, j.senha_hash))) { res.status(401).json({ erro: 'Apelido, e-mail ou senha não conferem.' }); return; }
   const id = String(j.id);
   res.json({ token: await abreSessao(id), jogador: { id, nome: j.nome, lado: ladoOk(j.lado) ? j.lado : null } });
